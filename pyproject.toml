@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "abliteration-toolkit"
+version = "0.1.0"
+description = "A small, heavily-documented library and tutorial for LLM abliteration (removing refusal behaviour)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Yann Smatti" }]
+keywords = ["llm", "abliteration", "refusal", "mechanistic-interpretability", "transformers"]
+
+# Only numpy is mandatory: the math core is backend-agnostic and fully usable
+# (and testable) with numpy alone. torch/transformers are optional extras.
+dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+# Everything needed to abliterate a REAL HuggingFace model.
+model = ["torch>=2.1", "transformers>=4.40", "datasets>=2.18", "accelerate>=0.27"]
+# Original-article backend (heavy, architecture-limited).
+transformerlens = ["transformer-lens>=2.0"]
+# Test / lint.
+dev = ["pytest>=8.0", "ruff>=0.4"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+# Collect the unit tests in tests/ AND the doctests embedded in the docstrings
+# of src/, so the worked examples in the documentation are verified too.
+testpaths = ["src", "tests"]
+addopts = "-q --doctest-modules"

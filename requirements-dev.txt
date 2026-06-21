@@ -1,0 +1,12 @@
+# Lightweight dev / test requirements (NO torch).
+#
+# The numerical core is backend-agnostic, so the entire test suite runs on numpy
+# alone -- no torch, no model download, no network. This is all you need to run
+# `pytest` and lint the code.
+#
+# To work on the model-touching modules against a REAL model, also install the
+# full stack:  pip install -r requirements.txt
+
+numpy>=1.24
+pytest>=8.0
+ruff>=0.4

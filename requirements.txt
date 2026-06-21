@@ -1,0 +1,19 @@
+# Full runtime requirements to abliterate a REAL model.
+#
+# The pure-math core (abliteration.linalg) and the test suite need only numpy;
+# everything below is for actually loading and editing a HuggingFace model.
+# torch is a large download (hundreds of MB to several GB depending on the
+# CUDA build) -- install it only when you intend to run on a real model.
+
+numpy>=1.24
+
+# Model loading / tokenization / capture / orthogonalization on real weights.
+torch>=2.1
+transformers>=4.40
+datasets>=2.18           # optional: load_contrast_sets falls back to built-ins
+accelerate>=0.27         # device placement for large models
+
+# Optional second backend, mirroring the original article and FailSpy/abliterator.
+# Heavy and architecture-limited -- install only for the TransformerLens path:
+#   pip install transformer-lens
+# transformer-lens>=2.0

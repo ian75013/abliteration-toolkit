@@ -1,0 +1,37 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# LaTeX build artifacts (the committed PDF is kept; intermediates are not)
+docs/*.aux
+docs/*.log
+docs/*.out
+docs/*.toc
+docs/*.fls
+docs/*.fdb_latexmk
+docs/*.synctex.gz
+docs/*.bbl
+docs/*.blg
+
+# Local model / data caches -- never commit weights or datasets
+*.safetensors
+*.bin
+models/
+data/
+
+# OS / editor
+.DS_Store
+.idea/
+*.swp
+
+# Local agent / editor config (kept on disk, not published)
+.claude/
