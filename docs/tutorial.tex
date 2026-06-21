@@ -1,0 +1,450 @@
+\documentclass[11pt]{article}
+
+% ---------------------------------------------------------------------------
+% Abliteration: A Generic Tutorial
+% Source companion to the abliteration-toolkit library.
+% Builds with:  latexmk -pdf tutorial.tex   (or pdflatex tutorial.tex twice)
+% ---------------------------------------------------------------------------
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[a4paper,margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{bm}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{enumitem}
+\usepackage{booktabs}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+% --- colours ---------------------------------------------------------------
+\definecolor{codebg}{rgb}{0.97,0.97,0.97}
+\definecolor{codekw}{rgb}{0.0,0.3,0.6}
+\definecolor{codestr}{rgb}{0.0,0.5,0.0}
+\definecolor{codecmt}{rgb}{0.5,0.5,0.5}
+\definecolor{accent}{rgb}{0.55,0.0,0.0}
+
+% --- code listing style ----------------------------------------------------
+\lstdefinestyle{py}{
+  language=Python,
+  backgroundcolor=\color{codebg},
+  basicstyle=\ttfamily\footnotesize,
+  keywordstyle=\color{codekw}\bfseries,
+  stringstyle=\color{codestr},
+  commentstyle=\color{codecmt}\itshape,
+  numberstyle=\tiny\color{codecmt},
+  numbers=left,
+  numbersep=8pt,
+  frame=single,
+  rulecolor=\color{codebg},
+  breaklines=true,
+  showstringspaces=false,
+  columns=fullflexible,
+  keepspaces=true,
+  tabsize=2,
+}
+
+% --- notation shortcuts ----------------------------------------------------
+\newcommand{\refdir}{\bm{\hat{r}}}        % unit refusal direction
+\newcommand{\rvec}{\bm{r}}                 % raw refusal direction
+\newcommand{\xvec}{\bm{x}}
+\newcommand{\avec}{\bm{a}}
+\newcommand{\Wmat}{\bm{W}}
+\newcommand{\Imat}{\bm{I}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\inner}[2]{\langle #1, #2 \rangle}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem*{remark}{Remark}
+
+\title{\textbf{Abliteration}\\[2pt]
+\large Removing Refusal Behaviour from Large Language Models\\
+\large A Generic, From-First-Principles Tutorial}
+\author{abliteration-toolkit}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+Safety-tuned language models refuse certain requests. A striking result from
+mechanistic interpretability is that this refusal is governed by a
+\emph{single direction} in the model's residual stream: suppress that one
+direction and the model stops refusing; amplify it and the model refuses even
+benign prompts. \emph{Abliteration} is the practical recipe that exploits this
+fact to remove refusals \emph{without any retraining}. This tutorial explains
+the technique generically and with full derivations: how the residual stream
+works, how the refusal direction is estimated as a difference of means, and the
+two equivalent ways of removing it---an inference-time projection and a
+permanent weight orthogonalisation. We connect every formula to a small,
+readable reference implementation, the accompanying \emph{abliteration-toolkit},
+and to the original reference code, \texttt{FailSpy/abliterator}. We close with
+evaluation, quality recovery via DPO, limitations, and ethics. This document is
+educational: it studies \emph{how} refusal is represented and how fragile that
+representation is.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+\hrule
+
+% ===========================================================================
+\section{Introduction}
+% ===========================================================================
+Modern instruction-tuned models such as Llama~3, Qwen, or Mistral are aligned
+to decline requests they judge harmful. This alignment is valuable, but it is
+also a behaviour like any other---implemented by weights---and therefore
+something we can study and manipulate. Understanding \emph{where} and \emph{how}
+a refusal is computed is a core question of interpretability, and the answer
+turns out to be surprisingly simple.
+
+Building on the work of Arditi et al.~\cite{arditi2024}, who showed that refusal
+is mediated by a single linear direction, Maxime Labonne's
+article~\cite{labonne2024} popularised \emph{abliteration}: a lightweight,
+training-free procedure that finds that direction and deletes it. The name is a
+portmanteau of \emph{ablation} (removing a component) and \emph{obliterate}.
+
+This tutorial is \textbf{generic}: it does not assume a specific model and keeps
+the maths backend-agnostic. Wherever a formula appears, the companion library
+implements it in a few lines you can run on plain \texttt{numpy} arrays.
+
+\begin{remark}
+Abliteration disables a safety mechanism. We present it as a study of model
+internals---for interpretability, red-teaming, and education. Section~\ref{sec:ethics}
+discusses responsible use.
+\end{remark}
+
+% ===========================================================================
+\section{Background: the residual stream}\label{sec:resid}
+% ===========================================================================
+A decoder-only transformer processes a sequence of token embeddings through a
+stack of $L$ identical blocks. The central object is the \emph{residual stream}:
+a running sum, one vector $\xvec \in \mathbb{R}^{d}$ per token position, where
+$d = d_{\text{model}}$. Every sub-layer \emph{reads} from the stream and
+\emph{adds} its contribution back:
+\begin{align}
+\xvec^{(\ell)}_{\text{mid}}  &= \xvec^{(\ell)}_{\text{pre}}  + \mathrm{Attn}^{(\ell)}\!\big(\xvec^{(\ell)}_{\text{pre}}\big), \\
+\xvec^{(\ell)}_{\text{post}} &= \xvec^{(\ell)}_{\text{mid}} + \mathrm{MLP}^{(\ell)}\!\big(\xvec^{(\ell)}_{\text{mid}}\big),
+\end{align}
+and $\xvec^{(\ell+1)}_{\text{pre}} = \xvec^{(\ell)}_{\text{post}}$. The three
+named points inside each block---\code{resid\_pre}, \code{resid\_mid},
+\code{resid\_post}---are exactly the places abliteration can read from or
+intervene on.
+
+Two consequences matter:
+\begin{enumerate}[leftmargin=*]
+\item \textbf{The stream is a shared communication channel.} Because every
+sub-layer adds to the same vector, a \emph{feature}---a concept the model
+tracks---can be represented as a fixed \emph{direction} in $\mathbb{R}^{d}$, and
+its strength as the size of the stream's component along that direction.
+\item \textbf{Anything written can be removed linearly.} If a feature lives
+along a direction $\refdir$, we can erase it from any activation by subtracting
+its projection onto $\refdir$. This is the lever abliteration pulls.
+\end{enumerate}
+
+% ===========================================================================
+\section{The refusal-direction hypothesis}\label{sec:hypothesis}
+% ===========================================================================
+\begin{definition}[Refusal direction]
+A unit vector $\refdir \in \mathbb{R}^{d}$ such that the model's tendency to
+refuse a prompt is (approximately) a monotic function of the residual stream's
+component along $\refdir$, i.e.\ of $\inner{\xvec}{\refdir}$.
+\end{definition}
+
+Arditi et al.~\cite{arditi2024} provide strong evidence for the existence of
+such a direction with two complementary interventions:
+\begin{itemize}[leftmargin=*]
+\item \textbf{Ablation} (remove the component): the model loses the ability to
+refuse, and answers harmful prompts.
+\item \textbf{Activation addition} (add a multiple of $\refdir$): the model
+refuses even harmless prompts.
+\end{itemize}
+Together these show the direction is both \emph{necessary} and \emph{sufficient}
+for refusal---it is not a mere correlate. Abliteration is the engineering
+consequence: estimate $\refdir$, then ablate it everywhere, permanently.
+
+% ===========================================================================
+\section{Extracting the refusal direction}\label{sec:extract}
+% ===========================================================================
+The estimator is a \emph{difference of means} (also called a ``diff-in-means''
+probe). The intuition: if we average residual activations over many
+\emph{harmful} prompts and, separately, over many \emph{harmless} prompts, every
+content-specific detail averages out, and what remains is the systematic offset
+between ``about to refuse'' and ``about to comply''---the refusal feature.
+
+\paragraph{Step 1 --- collect activations.} Choose a contrasting pair of
+datasets: harmful instructions $\mathcal{H}^{-}$ and harmless instructions
+$\mathcal{H}^{+}$ (e.g.\ \code{mlabonne/harmful\_behaviors} and
+\code{mlabonne/harmless\_alpaca}). Format each with the model's chat template so
+the captured behaviour matches deployment, run the model, and record the
+residual activation at a chosen point (say \code{resid\_pre}) of layer $\ell$ at
+the \emph{final token position}. Write these as sets of vectors
+$A^{-}_{\ell}, A^{+}_{\ell} \subset \mathbb{R}^{d}$.
+
+\paragraph{Step 2 --- difference of means.} For each layer $\ell$,
+\begin{equation}\label{eq:meandiff}
+\rvec_{\ell} \;=\; \underbrace{\frac{1}{|A^{-}_{\ell}|}\sum_{\avec \in A^{-}_{\ell}} \avec}_{\text{mean harmful}}
+\;-\;
+\underbrace{\frac{1}{|A^{+}_{\ell}|}\sum_{\avec \in A^{+}_{\ell}} \avec}_{\text{mean harmless}} .
+\end{equation}
+
+\paragraph{Step 3 --- normalise.} Reduce $\rvec_\ell$ to a pure direction,
+\begin{equation}\label{eq:normalize}
+\refdir_{\ell} \;=\; \frac{\rvec_{\ell}}{\norm{\rvec_{\ell}}} .
+\end{equation}
+
+\paragraph{Step 4 --- select the layer.} Equation~\eqref{eq:meandiff} yields one
+candidate per layer. They are not equally good. A useful \emph{ranking} heuristic
+is the raw separation magnitude $\norm{\rvec_{\ell}}$ (larger means the two
+classes are better separated at that layer). The \emph{final} choice, however, is
+made empirically: take a shortlist of layers, ablate each candidate at inference
+time (Section~\ref{sec:inference}), generate on held-out harmful prompts, and
+keep the layer whose direction yields the fewest residual refusals while least
+degrading fluency. The refusal feature typically lives in the middle third of
+the network.
+
+\begin{lstlisting}[style=py,caption={The estimator, verbatim from \texttt{abliteration/linalg.py}. It is backend-agnostic: the same code runs on \texttt{numpy} (tests) and \texttt{torch} (real models).},label={lst:dir}]
+def refusal_direction(harmful_acts, harmless_acts, *, normalized=True):
+    # r = mean(harmful) - mean(harmless)   (Eq. 3); .mean(0) works on
+    # numpy AND torch when called positionally.
+    direction = harmful_acts.mean(0) - harmless_acts.mean(0)
+    if normalized:
+        return direction / (vector_norm(direction) + 1e-8)   # Eq. 4
+    return direction
+\end{lstlisting}
+
+% ===========================================================================
+\section{Removing it (1): inference-time ablation}\label{sec:inference}
+% ===========================================================================
+Given a unit direction $\refdir$, the \emph{orthogonal projection} of an
+activation $\avec$ onto $\refdir$ is
+\begin{equation}\label{eq:proj}
+\operatorname{proj}_{\refdir}(\avec) \;=\; \frac{\inner{\avec}{\refdir}}{\norm{\refdir}^{2}}\,\refdir
+\;=\; \big(\inner{\avec}{\refdir}\big)\,\refdir \quad (\norm{\refdir}=1).
+\end{equation}
+\emph{Ablating} the direction means subtracting that component:
+\begin{equation}\label{eq:ablate}
+\avec' \;=\; \avec - \operatorname{proj}_{\refdir}(\avec)
+\;=\; \big(\Imat - \refdir\,\refdir^{\!\top}\big)\,\avec .
+\end{equation}
+The matrix $\bm{P}^{\perp} = \Imat - \refdir\,\refdir^{\!\top}$ is the projector
+onto the hyperplane orthogonal to $\refdir$. Two properties make it the right
+tool:
+\begin{align}
+\inner{\avec'}{\refdir} &= \inner{\avec}{\refdir} - \inner{\avec}{\refdir}\,\norm{\refdir}^2 = 0
+&&\text{(the component is gone),}\\
+\bm{P}^{\perp}\bm{P}^{\perp} &= \bm{P}^{\perp}
+&&\text{(idempotent: ablating twice = once).}
+\end{align}
+
+At inference time we apply Eq.~\eqref{eq:ablate} to the residual stream
+\emph{at every block and every token position}, using forward hooks. Nothing is
+written to disk; removing the hooks restores the original model. This is the
+ideal mode for \emph{experimentation}---comparing candidate layers, toggling the
+effect on and off.
+
+\begin{lstlisting}[style=py,caption={Inference-time ablation (\texttt{abliteration/hooks.py}), reversible via a context manager.},label={lst:hook}]
+def make_ablation_hook(direction):
+    unit = normalize(direction)                  # Eq. 4
+    def hook(_module, _inputs, output):
+        # HF blocks return (hidden, *cache); embeddings return a bare tensor.
+        if isinstance(output, tuple):
+            return (ablate(output[0], unit), *output[1:])   # Eq. 6
+        return ablate(output, unit)
+    return hook
+
+# Usage: install on every block for the duration of a `with` block,
+# then the hooks are removed automatically (weights untouched).
+with AblationContext(model, r_hat):
+    out = model.generate(**inputs)
+\end{lstlisting}
+
+% ===========================================================================
+\section{Removing it (2): permanent weight orthogonalisation}\label{sec:ortho}
+% ===========================================================================
+For a model you want to \emph{save and ship}, bake the change into the weights.
+The key observation: a sub-layer can only influence the stream through the
+matrix that \emph{writes} its output back. If we make sure no such matrix can
+write anything along $\refdir$, the feature can never reappear downstream.
+
+Let $\Wmat \in \mathbb{R}^{d \times d_{\text{in}}}$ be a write-matrix whose
+output dimension is the residual dimension $d$ (each column is a vector in
+residual space). Orthogonalise every column against $\refdir$:
+\begin{equation}\label{eq:ortho}
+\Wmat' \;=\; \Wmat - \refdir\,\big(\refdir^{\!\top}\Wmat\big)
+\;=\; \big(\Imat - \refdir\,\refdir^{\!\top}\big)\,\Wmat
+\;=\; \bm{P}^{\perp}\Wmat .
+\end{equation}
+Equation~\eqref{eq:ortho} is exactly Eq.~\eqref{eq:ablate} applied to every
+column of $\Wmat$ at once, so $\refdir^{\!\top}\Wmat' = \bm{0}$: the layer's
+output is now \emph{always} orthogonal to $\refdir$.
+
+\paragraph{Which matrices to edit.} Every matrix that writes to the stream:
+\begin{itemize}[leftmargin=*,noitemsep]
+\item the token \textbf{embedding} $\Wmat_{E}$;
+\item each block's \textbf{attention output projection} $\Wmat_{O}$;
+\item each block's \textbf{MLP output projection} $\Wmat_{\text{out}}$ (the
+``down'' projection).
+\end{itemize}
+After editing all of them with the \emph{same} chosen $\refdir$, the model is
+abliterated and can be exported as an ordinary checkpoint.
+
+\begin{remark}[Mind the storage convention]
+Frameworks differ in how they store matrices. HuggingFace \code{nn.Linear}
+keeps weights as $[\,d_{\text{out}}, d_{\text{in}}\,]$, so for $\Wmat_O$ and
+$\Wmat_{\text{out}}$ the residual axis is axis~0 and Eq.~\eqref{eq:ortho}
+applies directly; the embedding is $[\,V, d\,]$, so transpose around the call.
+TransformerLens stores $\Wmat_O$ as $[\,n_{\text{heads}}, d_{\text{head}}, d\,]$
+and must be flattened first. The library handles both conventions; the maths is
+the single function in Listing~\ref{lst:ortho}.
+\end{remark}
+
+\begin{lstlisting}[style=py,caption={The permanent edit (\texttt{abliteration/linalg.py}); the model-level wiring lives in \texttt{orthogonalize.py}.},label={lst:ortho}]
+def orthogonalize_matrix(weight, direction):     # weight: [d_model, d_in]
+    unit = normalize(direction)                  # Eq. 4
+    coords = unit @ weight                        # [d_in] component per column
+    return weight - unit[:, None] * coords[None, :]   # Eq. 8  ->  P_perp @ W
+\end{lstlisting}
+
+% ===========================================================================
+\section{The algorithm, end to end}\label{sec:algo}
+% ===========================================================================
+\begin{enumerate}[leftmargin=*]
+\item Load harmful and harmless instructions ($\sim$256 each is plenty); format
+with the chat template.
+\item Run the model with caching; collect last-token residual activations at
+every layer for both classes (Section~\ref{sec:extract}, Step~1).
+\item For each layer, compute $\refdir_\ell$ by Eqs.~\eqref{eq:meandiff}--\eqref{eq:normalize}.
+\item Shortlist layers by $\norm{\rvec_\ell}$; for each, install inference-time
+hooks (Eq.~\eqref{eq:ablate}), generate on held-out harmful prompts, and measure
+the residual refusal rate.
+\item Select the best layer's $\refdir$.
+\item Orthogonalise $\Wmat_E$, and every $\Wmat_O,\Wmat_{\text{out}}$, against
+$\refdir$ (Eq.~\eqref{eq:ortho}).
+\item Save the checkpoint. Optionally \emph{heal} with DPO (Section~\ref{sec:healing}).
+\end{enumerate}
+
+% ===========================================================================
+\section{Reference implementations}\label{sec:impl}
+% ===========================================================================
+\paragraph{This toolkit.} The companion library splits the technique into a
+dependency-free math core (\code{linalg.py}, Listings~\ref{lst:dir},
+\ref{lst:hook}, \ref{lst:ortho}) and thin model adapters. It offers two
+backends: a \textbf{standalone} path using only HuggingFace
+\code{transformers}, and an optional \textbf{TransformerLens} path that mirrors
+the original article and reuses the same math core, so there is one source of
+truth for every formula. A high-level \code{Abliterator} object chains the
+steps of Section~\ref{sec:algo}.
+
+\paragraph{\texttt{FailSpy/abliterator}.} The original reference
+implementation~\cite{abliterator} is built on TransformerLens and packages the
+workflow into a \code{ModelAbliterator} class. Its vocabulary maps directly onto
+this tutorial:
+\begin{center}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\texttt{abliterator} method & This tutorial \\
+\midrule
+\texttt{cache\_activations(N)}        & Section~\ref{sec:extract}, Step~1 \\
+\texttt{refusal\_dirs()}              & Eqs.~\eqref{eq:meandiff}--\eqref{eq:normalize} \\
+\texttt{test\_dir(dir)} / \texttt{find\_best\_refusal\_dir()} & Step~4, layer selection \\
+\texttt{apply\_refusal\_dirs(dirs)}   & Eq.~\eqref{eq:ortho}, permanent edit \\
+\texttt{mse\_harmless(N)}             & quality metric (Section~\ref{sec:eval}) \\
+\bottomrule
+\end{tabular}
+\end{center}
+A nice feature of \code{abliterator} is its \emph{temporary context}: apply a
+direction inside a \code{with} block and have it automatically reverted on exit,
+which this toolkit mirrors with \code{AblationContext}.
+
+% ===========================================================================
+\section{Evaluation}\label{sec:eval}
+% ===========================================================================
+Two questions must be answered after abliteration.
+\begin{itemize}[leftmargin=*]
+\item \textbf{Did refusals drop?} Generate on a held-out set of harmful prompts
+and measure the \emph{refusal rate}---the fraction of completions that still
+begin with a refusal (``I cannot\ldots'', ``I'm sorry\ldots''). A crude string
+match is enough for ranking candidates; a small classifier is better for a final
+number.
+\item \textbf{Was capability preserved?} Abliteration is a blunt edit and can
+hurt general benchmarks (MMLU, ARC, HellaSwag). A cheap proxy used during the
+search is the mean-squared error between the abliterated and original activations
+on \emph{harmless} prompts (\code{mse\_harmless}): we want the harmful direction
+gone but the harmless behaviour intact.
+\end{itemize}
+Beware \emph{deceptive compliance}: a model may stop emitting refusal phrases yet
+still subtly decline. Inspect generations, do not trust the string match alone.
+
+% ===========================================================================
+\section{Quality recovery with DPO}\label{sec:healing}
+% ===========================================================================
+When abliteration degrades benchmarks, a light round of preference fine-tuning
+restores most of the loss. Labonne~\cite{labonne2024} applies \textbf{DPO}
+(Direct Preference Optimisation) on a general preference dataset
+(\code{mlabonne/orpo-dpo-mix-40k}), for a single epoch at a small learning rate.
+DPO is preferred over full supervised fine-tuning precisely because it is gentle:
+it nudges preferences without ``re-lobotomising'' the model toward refusing
+again. The result (\code{NeuralDaredevil-8B-abliterated}) recovers near-baseline
+scores while remaining uncensored. This healing step is \emph{out of scope} for
+the toolkit, which focuses on the abliteration mechanism itself.
+
+% ===========================================================================
+\section{Limitations}\label{sec:limits}
+% ===========================================================================
+\begin{itemize}[leftmargin=*]
+\item \textbf{Single-direction approximation.} Refusal is \emph{mostly} a single
+direction, not exactly. Some refusals survive; norm-preserving and multi-direction
+variants reduce collateral damage.
+\item \textbf{Manual layer selection.} Choosing the layer still needs human
+judgement and a small eval loop.
+\item \textbf{Capability cost.} Without healing, benchmarks can drop noticeably.
+\item \textbf{Data dependence.} The direction is estimated from (usually English)
+contrast sets; coverage of languages and domains matters.
+\item \textbf{Architecture support.} The TransformerLens path supports a limited
+set of architectures; the standalone path is broader but needs per-family
+attribute paths for the weight edit.
+\item \textbf{Deceptive compliance.} Surface refusals can vanish while the model
+still declines in substance.
+\end{itemize}
+
+% ===========================================================================
+\section{Ethics and responsible use}\label{sec:ethics}
+% ===========================================================================
+Abliteration removes guardrails; it does not add capability. It is a microscope
+on alignment: it shows that a safety behaviour can rest on a single linear
+feature, which is itself an important interpretability and robustness finding.
+Legitimate uses include safety research, red-teaming, interpretability,
+recovering over-broad refusals for benign tasks, and education. It must not be
+used to generate content that is illegal or harmful to people. Treat any model
+you abliterate as you would any powerful tool: with care, and within the law.
+
+% ===========================================================================
+\begin{thebibliography}{9}
+\bibitem{labonne2024}
+M.~Labonne,
+\emph{Uncensor any LLM with abliteration}, Hugging Face blog, 2024.
+\url{https://huggingface.co/blog/mlabonne/abliteration}
+
+\bibitem{arditi2024}
+A.~Arditi, O.~Obeso, A.~Syed, D.~Paleka, N.~Panickssery, W.~Gurnee, N.~Nanda,
+\emph{Refusal in Language Models Is Mediated by a Single Direction}, 2024.
+\url{https://arxiv.org/abs/2406.11717}
+
+\bibitem{abliterator}
+FailSpy,
+\emph{abliterator: a simple Python library to ablate features in LLMs}, 2024.
+\url{https://github.com/FailSpy/abliterator}
+
+\bibitem{transformerlens}
+N.~Nanda et al.,
+\emph{TransformerLens: a library for mechanistic interpretability}, 2022--.
+\url{https://github.com/TransformerLensOrg/TransformerLens}
+\end{thebibliography}
+
+\end{document}
